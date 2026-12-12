@@ -227,8 +227,7 @@ class WorkerManager:
             *plan.input_args,
         ]
         cmd += [
-            "-c",
-            "copy",
+            *(plan.output_args or ["-c", "copy"]),
             "-f",
             "rtsp",
             "-rtsp_transport",
@@ -262,14 +261,22 @@ class WorkerManager:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
+                    pass_fds=(plan.audio_read_fd,)
+                        if plan.audio_read_fd is not None else (),
                 )
             except Exception as exc:
+                plan.close()
                 worker.state = "error"
                 worker.detail = f"failed to spawn ffmpeg: {exc}"
                 return
+            finally:
+                plan.close_audio_read()
 
             worker.started_at = time.time()
-            detail = await self._supervise_publisher(worker, plan)
+            try:
+                detail = await self._supervise_publisher(worker, plan)
+            finally:
+                plan.close()
             worker.proc = None
             worker.started_at = None
             if worker._stop.is_set():
