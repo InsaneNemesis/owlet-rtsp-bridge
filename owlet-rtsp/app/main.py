@@ -190,9 +190,30 @@ async def logout(request: Request) -> Response:
     return response
 
 
+_stream_seen: dict[str, tuple[int, float]] = {}
+
+
+def stale_streams(statuses: list[dict[str, Any]], now: float) -> list[str]:
+    """Paths that are not ready, or whose byte count stopped moving."""
+    stale = []
+    for info in statuses:
+        path, received = info["path"], info.get("bytes_received") or 0
+        seen = _stream_seen.get(path)
+        if seen is None or seen[0] != received:
+            seen = _stream_seen[path] = (received, now)
+        if not info.get("ready") or now - seen[1] > settings.video_stall_seconds:
+            stale.append(path)
+    return stale
+
+
 @app.get("/api/health")
-async def health() -> dict[str, Any]:
-    return {"ok": True, "media": await server.healthy(), "time": time.time()}
+async def health() -> Response:
+    # 503 when a camera stream is down, so Docker and monitors see it. The
+    # process itself being up is not enough for a baby monitor.
+    now = time.time()
+    stale = stale_streams(await manager.status(), now)
+    body = {"ok": not stale, "media": await server.healthy(), "stale": stale, "time": now}
+    return JSONResponse(body, status_code=503 if stale else 200)
 
 
 @app.get("/api/state", dependencies=[Depends(require_auth)])
