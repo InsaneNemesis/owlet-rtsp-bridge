@@ -139,9 +139,21 @@ impl Reassembly {
             return Err(invalid("Invalid audio output descriptor"));
         }
 
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .open(format!("/proc/self/fd/{fd}"))?;
+        // The descriptor is inherited from the parent and belongs to this
+        // process alone, so take ownership of it: dropping the writer then
+        // closes it and the reader sees EOF. Claim it at most once so a
+        // second call can never close the same descriptor twice.
+        static CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let fd = i32::try_from(fd).map_err(|_| invalid("Invalid audio output descriptor"))?;
+        if !std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists() {
+            return Err(invalid("Audio output descriptor is not open"));
+        }
+        if CLAIMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(invalid("Audio output descriptor already in use"));
+        }
+        // SAFETY: the descriptor is open (checked above), is not owned by any
+        // other object in this process, and is claimed only once.
+        let mut output = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
 
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
 
