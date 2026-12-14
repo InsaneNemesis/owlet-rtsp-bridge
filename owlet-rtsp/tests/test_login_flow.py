@@ -138,7 +138,8 @@ def login(client):
 
 def test_login_imports_native_cameras(client):
     assert client.get("/", follow_redirects=False).headers["location"] == "/login"
-    assert client.get("/api/health").status_code == 200
+    # Health is public; the fake MediaMTX reports down, so it is 503 rather than 401.
+    assert client.get("/api/health").status_code == 503
     assert client.get("/api/state").status_code == 401
     assert client.post("/api/account/unlink").status_code == 401
     assert "HttpOnly" in login(client).headers["set-cookie"]

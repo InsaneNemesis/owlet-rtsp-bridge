@@ -8,7 +8,9 @@ import errno
 import fcntl
 import os
 import re
+import select
 import shutil
+import time
 import tempfile
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
@@ -31,6 +33,9 @@ class Plan:
     audio_read_fd: int | None = None
     audio_write_fd: int | None = None
     audio_fifo: str | None = None
+    # time.time() of the last video chunk and audio frame from the camera.
+    video_seen: float | None = None
+    audio_seen: float | None = None
     output_args: list[str] | None = None
 
     def close_audio_read(self) -> None:
@@ -63,18 +68,47 @@ _F_SETPIPE_SZ = 1031
 _FIFO_BYTES = 4096
 
 
-async def relay_audio(read_fd: int, fifo: str, stop: asyncio.Event) -> int:
-    """Copy native audio into ffmpeg's FIFO, dropping what ffmpeg is not reading.
+def split_adts(buffer: bytearray) -> list[bytes]:
+    """Remove and return the complete ADTS frames at the front of buffer.
+
+    Bytes before a sync word are discarded. A partial frame stays in the
+    buffer until the rest of it arrives.
+    """
+    frames = []
+    while True:
+        start = 0
+        while start + 1 < len(buffer) and not (buffer[start] == 0xFF and buffer[start + 1] & 0xF6 == 0xF0):
+            start += 1
+        if start:
+            del buffer[:start]
+        if len(buffer) < 7:
+            return frames
+        length = ((buffer[3] & 0x03) << 11) | (buffer[4] << 3) | (buffer[5] >> 5)
+        if length < 7:
+            del buffer[:1]  # not a real header; keep searching
+            continue
+        if len(buffer) < length:
+            return frames
+        frames.append(bytes(buffer[:length]))
+        del buffer[:length]
+
+
+async def relay_audio(read_fd: int, fifo: str, stop: asyncio.Event,
+                      on_frame: Callable[[], None] | None = None) -> int:
+    """Copy native audio into ffmpeg's FIFO as whole ADTS frames.
 
     Audio that arrives before ffmpeg opens its audio input, or while ffmpeg is
     behind, is dropped instead of queued. ffmpeg stamps audio on arrival, so a
-    queue would become a fixed delay behind the video. Returns dropped bytes.
+    queue would become a fixed delay behind the video. Frames are written one
+    at a time; each is smaller than PIPE_BUF, so a write is all or nothing and
+    a frame is never cut. Returns the number of dropped frames.
     """
     loop = asyncio.get_running_loop()
     os.set_blocking(read_fd, False)
     readable = asyncio.Event()
     loop.add_reader(read_fd, readable.set)
     out: int | None = None
+    pending = bytearray()
     dropped = 0
     try:
         while not stop.is_set():
@@ -87,23 +121,31 @@ async def relay_audio(read_fd: int, fifo: str, stop: asyncio.Event) -> int:
                     break
                 if not chunk:
                     return dropped
-                if out is None:
-                    try:
-                        out = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
-                    except OSError as exc:
-                        if exc.errno != errno.ENXIO:
-                            raise
-                        dropped += len(chunk)
+                pending += chunk
+                if len(pending) > 65536:  # no sync word in a long stretch
+                    del pending[:-8192]
+                for frame in split_adts(pending):
+                    if on_frame is not None:
+                        on_frame()
+                    if out is None:
+                        try:
+                            out = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        except OSError as exc:
+                            if exc.errno != errno.ENXIO:
+                                raise
+                            dropped += 1
+                            continue
+                        with contextlib.suppress(OSError):
+                            fcntl.fcntl(out, _F_SETPIPE_SZ, _FIFO_BYTES)
+                    if len(frame) > select.PIPE_BUF:
+                        dropped += 1  # could be split by a partial write
                         continue
-                    with contextlib.suppress(OSError):
-                        fcntl.fcntl(out, _F_SETPIPE_SZ, _FIFO_BYTES)
-                try:
-                    written = os.write(out, chunk)
-                except BlockingIOError:
-                    written = 0
-                except BrokenPipeError:
-                    return dropped
-                dropped += len(chunk) - written
+                    try:
+                        os.write(out, frame)
+                    except BlockingIOError:
+                        dropped += 1
+                    except BrokenPipeError:
+                        return dropped
         return dropped
     finally:
         loop.remove_reader(read_fd)
@@ -161,7 +203,10 @@ def native_plan(camera: dict[str, Any]) -> Plan:
 
         relay = None
         if plan.audio_read_fd is not None and plan.audio_fifo is not None:
-            relay = asyncio.create_task(relay_audio(plan.audio_read_fd, plan.audio_fifo, stop))
+            def heard() -> None:
+                plan.audio_seen = time.time()
+
+            relay = asyncio.create_task(relay_audio(plan.audio_read_fd, plan.audio_fifo, stop, heard))
 
         async def last_error(stream: asyncio.StreamReader) -> str:
             tail = ""
@@ -183,7 +228,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
             return tail
 
         stderr = asyncio.create_task(last_error(proc.stderr))
-        stalled = False
+        stalled = ""
         try:
             wait: float | None = None  # finding the camera can take minutes
             while not stop.is_set():
@@ -192,9 +237,23 @@ def native_plan(camera: dict[str, Any]) -> Plan:
                 except asyncio.TimeoutError:
                     # The native client keeps waiting after a Wi-Fi drop.
                     # End the session so the worker reconnects in seconds.
-                    stalled = True
+                    stalled = f"no video for {settings.video_stall_seconds:g} s"
                     break
                 wait = settings.video_stall_seconds
+                if chunk:
+                    now = time.time()
+                    first_video = plan.video_seen is None
+                    plan.video_seen = now
+                    if first_video:
+                        video_started = now
+                    if relay is not None:
+                        # Audio that stops while video flows would otherwise
+                        # go unnoticed. The first frame gets twice as long.
+                        since = plan.audio_seen or video_started
+                        limit = settings.video_stall_seconds * (1 if plan.audio_seen else 2)
+                        if now - since > limit:
+                            stalled = f"no audio for {now - since:.0f} s"
+                            break
                 if not chunk:
                     await proc.wait()
                     break
@@ -215,7 +274,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
                 with contextlib.suppress(asyncio.CancelledError, OSError):
                     await relay
         if stalled:
-            raise SourceUnavailable(f"no video for {settings.video_stall_seconds:g} s; reconnecting")
+            raise SourceUnavailable(f"{stalled}; reconnecting")
         if not stop.is_set():
             raise SourceUnavailable(detail or f"native client exited ({rc})")
 

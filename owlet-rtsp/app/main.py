@@ -194,15 +194,24 @@ _stream_seen: dict[str, tuple[int, float]] = {}
 
 
 def stale_streams(statuses: list[dict[str, Any]], now: float) -> list[str]:
-    """Paths that are not ready, or whose byte count stopped moving."""
+    """Paths that are down: not ready, output bytes stopped, or the camera's
+    video or audio input stopped. Each is reported as path:reason."""
+    limit = settings.video_stall_seconds
     stale = []
     for info in statuses:
         path, received = info["path"], info.get("bytes_received") or 0
         seen = _stream_seen.get(path)
         if seen is None or seen[0] != received:
             seen = _stream_seen[path] = (received, now)
-        if not info.get("ready") or now - seen[1] > settings.video_stall_seconds:
-            stale.append(path)
+        if not info.get("ready"):
+            stale.append(f"{path}:not-ready")
+        elif now - seen[1] > limit:
+            stale.append(f"{path}:output")
+        elif info.get("video_seen") is not None and now - info["video_seen"] > limit:
+            stale.append(f"{path}:video")
+        elif info.get("audio") and (info.get("audio_seen") is None
+                                    or now - info["audio_seen"] > limit):
+            stale.append(f"{path}:audio")
     return stale
 
 
@@ -212,8 +221,10 @@ async def health() -> Response:
     # process itself being up is not enough for a baby monitor.
     now = time.time()
     stale = stale_streams(await manager.status(), now)
-    body = {"ok": not stale, "media": await server.healthy(), "stale": stale, "time": now}
-    return JSONResponse(body, status_code=503 if stale else 200)
+    media = await server.healthy()
+    ok = media and not stale
+    body = {"ok": ok, "media": media, "stale": stale, "time": now}
+    return JSONResponse(body, status_code=200 if ok else 503)
 
 
 @app.get("/api/state", dependencies=[Depends(require_auth)])
