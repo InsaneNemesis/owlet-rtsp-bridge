@@ -261,24 +261,23 @@ class WorkerManager:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
-                    pass_fds=(plan.audio_read_fd,)
-                        if plan.audio_read_fd is not None else (),
                 )
             except Exception as exc:
                 plan.close()
                 worker.state = "error"
                 worker.detail = f"failed to spawn ffmpeg: {exc}"
                 return
-            finally:
-                plan.close_audio_read()
 
             worker.started_at = time.time()
             try:
                 detail = await self._supervise_publisher(worker, plan)
             finally:
                 plan.close()
+            ran = time.time() - worker.started_at
             worker.proc = None
             worker.started_at = None
+            if ran >= 60:
+                backoff = 2.0  # a session that ran a while gets a quick retry
             if worker._stop.is_set():
                 worker.state = "stopped"
                 return

@@ -36,6 +36,9 @@ class Settings:
     )
     mediamtx_bin: str = field(default_factory=lambda: os.environ.get("MEDIAMTX_BIN", "mediamtx"))
     owlet_tutk_bin: str = field(default_factory=lambda: os.environ.get("OWLET_TUTK_BIN", "owlet-tutk"))
+    # Seconds without video, once streaming, before a session is restarted
+    # and before /api/health reports the stream as down.
+    video_stall_seconds: int = field(default_factory=lambda: max(5, _int("OWLET_VIDEO_STALL_SECONDS", 15)))
 
     # Optional read-side auth on the published RTSP paths.
     rtsp_user: str = field(default_factory=lambda: os.environ.get("RTSP_USER", ""))
