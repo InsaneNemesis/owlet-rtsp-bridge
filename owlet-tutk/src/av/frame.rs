@@ -130,8 +130,70 @@ pub struct Reassembly {
     highest_packet: Option<u16>,
     resend: bool,
     ready: HashMap<u32, (u8, Vec<u8>)>,
+    audio_output: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    audio_output_failed: bool,
 }
 impl Reassembly {
+    pub(crate) fn enable_audio_output(&mut self, fd: u32) -> std::io::Result<()> {
+        if fd < 3 {
+            return Err(invalid("Invalid audio output descriptor"));
+        }
+
+        // The descriptor is inherited from the parent and belongs to this
+        // process alone, so take ownership of it: dropping the writer then
+        // closes it and the reader sees EOF. Claim it at most once so a
+        // second call can never close the same descriptor twice.
+        static CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let fd = i32::try_from(fd).map_err(|_| invalid("Invalid audio output descriptor"))?;
+        if !std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists() {
+            return Err(invalid("Audio output descriptor is not open"));
+        }
+        if CLAIMED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Err(invalid("Audio output descriptor already in use"));
+        }
+        // SAFETY: the descriptor is open (checked above), is not owned by any
+        // other object in this process, and is claimed only once.
+        let mut output = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+
+        std::thread::Builder::new()
+            .name("owlet-audio-output".into())
+            .spawn(move || {
+                while let Ok(bytes) = receiver.recv() {
+                    if let Err(e) = std::io::Write::write_all(&mut output, &bytes) {
+                        eprintln!("[audio] output error: {}", e);
+                        break;
+                    }
+                }
+            })?;
+
+        self.audio_output = Some(sender);
+        eprintln!("[audio] live audio output enabled");
+        Ok(())
+    }
+
+    fn forward_audio(&mut self, bytes: &[u8]) {
+        if let Some(sender) = &self.audio_output {
+            if let Err(e) = sender.try_send(bytes.to_vec()) {
+                if !self.audio_output_failed {
+                    eprintln!("[audio] audio queue unavailable: {}", e);
+                }
+                self.audio_output_failed = true;
+            }
+        }
+    }
+
+    pub(crate) fn check_audio_output(&self) -> std::io::Result<()> {
+        if self.audio_output_failed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Native audio output stalled or disconnected",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(resend: bool) -> Self {
         Self {
             resend,
@@ -193,6 +255,9 @@ impl Reassembly {
             return self.pop_ready();
         }
         self.reset(p.frame);
+        if class == 0 {
+            self.forward_audio(&bytes);
+        }
         (class != 0).then_some(bytes)
     }
     pub(crate) fn check_receive_window(&self) -> io::Result<()> {
@@ -219,6 +284,7 @@ impl Reassembly {
             if class != 0 {
                 return Some(bytes);
             }
+            self.forward_audio(&bytes);
         }
         None
     }

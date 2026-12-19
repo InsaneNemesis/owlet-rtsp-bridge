@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
+import fcntl
 import os
 import re
+import select
 import shutil
+import time
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -25,6 +30,127 @@ class Plan:
     input_args: list[str]
     feeder: Feeder
     note: str
+    audio_read_fd: int | None = None
+    audio_write_fd: int | None = None
+    audio_fifo: str | None = None
+    # time.time() of the last video chunk and audio frame from the camera.
+    video_seen: float | None = None
+    audio_seen: float | None = None
+    output_args: list[str] | None = None
+
+    def close_audio_read(self) -> None:
+        if self.audio_read_fd is not None:
+            fd = self.audio_read_fd
+            self.audio_read_fd = None
+            os.close(fd)
+
+    def close_audio_write(self) -> None:
+        if self.audio_write_fd is not None:
+            fd = self.audio_write_fd
+            self.audio_write_fd = None
+            os.close(fd)
+
+    def close(self) -> None:
+        self.close_audio_read()
+        self.close_audio_write()
+        if self.audio_fifo is not None:
+            fifo = self.audio_fifo
+            self.audio_fifo = None
+            with contextlib.suppress(OSError):
+                os.unlink(fifo)
+            with contextlib.suppress(OSError):
+                os.rmdir(os.path.dirname(fifo))
+
+
+# Smallest pipe buffer Linux allows. Keeps any audio backlog in front of
+# ffmpeg to a fraction of a second.
+_F_SETPIPE_SZ = 1031
+_FIFO_BYTES = 4096
+
+
+def split_adts(buffer: bytearray) -> list[bytes]:
+    """Remove and return the complete ADTS frames at the front of buffer.
+
+    Bytes before a sync word are discarded. A partial frame stays in the
+    buffer until the rest of it arrives.
+    """
+    frames = []
+    while True:
+        start = 0
+        while start + 1 < len(buffer) and not (buffer[start] == 0xFF and buffer[start + 1] & 0xF6 == 0xF0):
+            start += 1
+        if start:
+            del buffer[:start]
+        if len(buffer) < 7:
+            return frames
+        length = ((buffer[3] & 0x03) << 11) | (buffer[4] << 3) | (buffer[5] >> 5)
+        if length < 7:
+            del buffer[:1]  # not a real header; keep searching
+            continue
+        if len(buffer) < length:
+            return frames
+        frames.append(bytes(buffer[:length]))
+        del buffer[:length]
+
+
+async def relay_audio(read_fd: int, fifo: str, stop: asyncio.Event,
+                      on_frame: Callable[[], None] | None = None) -> int:
+    """Copy native audio into ffmpeg's FIFO as whole ADTS frames.
+
+    Audio that arrives before ffmpeg opens its audio input, or while ffmpeg is
+    behind, is dropped instead of queued. ffmpeg stamps audio on arrival, so a
+    queue would become a fixed delay behind the video. Frames are written one
+    at a time; each is smaller than PIPE_BUF, so a write is all or nothing and
+    a frame is never cut. Returns the number of dropped frames.
+    """
+    loop = asyncio.get_running_loop()
+    os.set_blocking(read_fd, False)
+    readable = asyncio.Event()
+    loop.add_reader(read_fd, readable.set)
+    out: int | None = None
+    pending = bytearray()
+    dropped = 0
+    try:
+        while not stop.is_set():
+            await readable.wait()
+            readable.clear()
+            while True:
+                try:
+                    chunk = os.read(read_fd, 65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    return dropped
+                pending += chunk
+                if len(pending) > 65536:  # no sync word in a long stretch
+                    del pending[:-8192]
+                for frame in split_adts(pending):
+                    if on_frame is not None:
+                        on_frame()
+                    if out is None:
+                        try:
+                            out = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        except OSError as exc:
+                            if exc.errno != errno.ENXIO:
+                                raise
+                            dropped += 1
+                            continue
+                        with contextlib.suppress(OSError):
+                            fcntl.fcntl(out, _F_SETPIPE_SZ, _FIFO_BYTES)
+                    if len(frame) > select.PIPE_BUF:
+                        dropped += 1  # could be split by a partial write
+                        continue
+                    try:
+                        os.write(out, frame)
+                    except BlockingIOError:
+                        dropped += 1
+                    except BrokenPipeError:
+                        return dropped
+        return dropped
+    finally:
+        loop.remove_reader(read_fd)
+        if out is not None:
+            os.close(out)
 
 
 def native_plan(camera: dict[str, Any]) -> Plan:
@@ -56,11 +182,31 @@ def native_plan(camera: dict[str, Any]) -> Plan:
             env["OWLET_TUTK_AUTHKEY"] = auth_key
         else:
             env.pop("OWLET_TUTK_AUTHKEY", None)
-        proc = await asyncio.create_subprocess_exec(
-            *command, env=env, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
+        env.pop("OWLET_AUDIO_FD", None)
+        audio_fds = ()
+
+        if plan.audio_write_fd is not None:
+            env["OWLET_AUDIO_FD"] = str(plan.audio_write_fd)
+            audio_fds = (plan.audio_write_fd,)
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *command, env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                pass_fds=audio_fds,
+            )
+        finally:
+            plan.close_audio_write()
         assert proc.stdout and proc.stderr
+
+        relay = None
+        if plan.audio_read_fd is not None and plan.audio_fifo is not None:
+            def heard() -> None:
+                plan.audio_seen = time.time()
+
+            relay = asyncio.create_task(relay_audio(plan.audio_read_fd, plan.audio_fifo, stop, heard))
 
         async def last_error(stream: asyncio.StreamReader) -> str:
             tail = ""
@@ -69,6 +215,11 @@ def native_plan(camera: dict[str, Any]) -> Plan:
                 found = re.fullmatch(r"device port (\d+)", text)
                 if found and cam_id is not None:
                     db.remember_port(cam_id, int(found.group(1)))
+                elif text.startswith("[audio]"):
+                    for secret in (password, auth_key):
+                        if secret:
+                            text = text.replace(secret, "[redacted]")
+                    print(text, flush=True)
                 elif text:
                     tail = text
             for secret in (password, auth_key):
@@ -77,9 +228,32 @@ def native_plan(camera: dict[str, Any]) -> Plan:
             return tail
 
         stderr = asyncio.create_task(last_error(proc.stderr))
+        stalled = ""
         try:
+            wait: float | None = None  # finding the camera can take minutes
             while not stop.is_set():
-                chunk = await proc.stdout.read(65536)
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(65536), wait)
+                except asyncio.TimeoutError:
+                    # The native client keeps waiting after a Wi-Fi drop.
+                    # End the session so the worker reconnects in seconds.
+                    stalled = f"no video for {settings.video_stall_seconds:g} s"
+                    break
+                wait = settings.video_stall_seconds
+                if chunk:
+                    now = time.time()
+                    first_video = plan.video_seen is None
+                    plan.video_seen = now
+                    if first_video:
+                        video_started = now
+                    if relay is not None:
+                        # Audio that stops while video flows would otherwise
+                        # go unnoticed. The first frame gets twice as long.
+                        since = plan.audio_seen or video_started
+                        limit = settings.video_stall_seconds * (1 if plan.audio_seen else 2)
+                        if now - since > limit:
+                            stalled = f"no audio for {now - since:.0f} s"
+                            break
                 if not chunk:
                     await proc.wait()
                     break
@@ -95,8 +269,63 @@ def native_plan(camera: dict[str, Any]) -> Plan:
                 pass
             detail = await stderr
             rc = await proc.wait()
+            if relay is not None:
+                relay.cancel()
+                with contextlib.suppress(asyncio.CancelledError, OSError):
+                    await relay
+        if stalled:
+            raise SourceUnavailable(f"{stalled}; reconnecting")
         if not stop.is_set():
             raise SourceUnavailable(detail or f"native client exited ({rc})")
 
-    return Plan(input_args=["-f", "h264", "-r", "15", "-i", "pipe:0"],
-                feeder=feed, note="Connecting. The first start can take 1 to 3 minutes while the camera port is found.")
+    plan = Plan(
+        input_args=["-f", "h264", "-r", "15", "-i", "pipe:0"],
+        feeder=feed,
+        note="Connecting. The first start can take 1 to 3 minutes while the camera port is found.",
+    )
+
+    if os.environ.get("OWLET_V2_LIVE_AUDIO") == "1":
+        try:
+            gain = float(os.environ.get("OWLET_V2_AUDIO_GAIN_DB", "10"))
+        except ValueError:
+            raise SourceUnavailable("Invalid audio gain")
+
+        if not -20 <= gain <= 30:
+            raise SourceUnavailable("Audio gain must be between -20 and 30 dB")
+
+        plan.audio_read_fd, plan.audio_write_fd = os.pipe()
+        plan.audio_fifo = os.path.join(tempfile.mkdtemp(prefix="owlet-audio-"), "audio.aac")
+        os.mkfifo(plan.audio_fifo, 0o600)
+
+        # Both inputs are stamped with the time they reach ffmpeg, and -copyts
+        # keeps those stamps comparable across the two inputs. Without this,
+        # video runs on an assumed 15 fps clock and audio on its sample count,
+        # each starting at zero when ffmpeg first reads it, so audio starts
+        # out of step and drifts further for as long as the session runs.
+        plan.input_args = [
+            "-copyts",
+            "-use_wallclock_as_timestamps", "1",
+            "-thread_queue_size", "512",
+            "-probesize", "262144",
+            "-analyzeduration", "1000000",
+            "-f", "h264", "-i", "pipe:0",
+            "-use_wallclock_as_timestamps", "1",
+            "-thread_queue_size", "64",
+            "-probesize", "8192",
+            "-analyzeduration", "500000",
+            "-f", "aac", "-i", plan.audio_fifo,
+        ]
+
+        plan.output_args = [
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-ar", "48000",
+            "-ac", "2",
+            "-b:a", "128k",
+            # async: small stretches absorb arrival jitter in the stamps.
+            "-af", f"aresample=async=1000,volume={gain:g}dB,alimiter=limit=0.95:level=0",
+        ]
+
+    return plan

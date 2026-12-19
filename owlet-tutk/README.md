@@ -37,4 +37,4 @@ The vendor-client interop result is in [evidence/vendor_interop_report.json](evi
 
 ## Limits
 
-The client supports LAN video only. Hardware testing covered model E96LM72 with firmware 4.2.146. Audio, two-way talk, and relay streaming are outside the release. See the [camera test record](evidence/real_camera.md).
+The client supports LAN video. With `OWLET_AUDIO_FD` set to an open, writable file descriptor, it also sends AUDIOSTART and writes the camera's audio frames to that descriptor. Hardware testing covered model E96LM72 with firmware 4.2.146. Two-way talk and relay streaming are outside the release. See the [camera test record](evidence/real_camera.md).
