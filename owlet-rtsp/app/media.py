@@ -192,6 +192,7 @@ class Worker:
     restarts: int = 0
     started_at: float | None = None
     proc: asyncio.subprocess.Process | None = None
+    plan: Plan | None = None
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _task: asyncio.Task[None] | None = None
 
@@ -206,6 +207,9 @@ class Worker:
             "restarts": self.restarts,
             "uptime": round(time.time() - self.started_at) if self.started_at else 0,
             "publisher_pid": self.proc.pid if self.proc and self.proc.returncode is None else None,
+            "audio": bool(self.plan and self.plan.audio_fifo),
+            "video_seen": self.plan.video_seen if self.plan else None,
+            "audio_seen": self.plan.audio_seen if self.plan else None,
         }
 
 
@@ -269,9 +273,11 @@ class WorkerManager:
                 return
 
             worker.started_at = time.time()
+            worker.plan = plan
             try:
                 detail = await self._supervise_publisher(worker, plan)
             finally:
+                worker.plan = None
                 plan.close()
             ran = time.time() - worker.started_at
             worker.proc = None

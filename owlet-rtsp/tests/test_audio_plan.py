@@ -58,19 +58,40 @@ def test_live_audio_rejects_bad_gain(monkeypatch, gain):
         sources.native_plan(CAMERA)
 
 
-def test_relay_drops_audio_until_ffmpeg_reads_then_forwards(tmp_path):
+def adts(payload: bytes) -> bytes:
+    length = 7 + len(payload)
+    header = bytes([0xFF, 0xF1, 0x50, 0x80 | (length >> 11), (length >> 3) & 0xFF, ((length & 7) << 5) | 0x1F, 0xFC])
+    return header + payload
+
+
+def test_split_adts_returns_whole_frames_and_resyncs():
+    a, b = adts(b"a" * 20), adts(b"b" * 30)
+    buffer = bytearray(b"junk" + a + b[:10])
+    assert sources.split_adts(buffer) == [a]
+    assert bytes(buffer) == b[:10]  # partial frame kept
+    buffer += b[10:]
+    assert sources.split_adts(buffer) == [b]
+    assert buffer == bytearray()
+
+
+def test_relay_drops_whole_frames_until_ffmpeg_reads_then_forwards(tmp_path):
+    stale, fresh = adts(b"s" * 40), adts(b"f" * 40)
+    heard = []
+
     async def run():
         fifo = str(tmp_path / "audio.aac")
         os.mkfifo(fifo)
         read_fd, write_fd = os.pipe()
         stop = asyncio.Event()
-        relay = asyncio.create_task(sources.relay_audio(read_fd, fifo, stop))
-        os.write(write_fd, b"stale" * 10)  # nobody is reading yet
+        relay = asyncio.create_task(sources.relay_audio(read_fd, fifo, stop, lambda: heard.append(1)))
+        os.write(write_fd, stale * 3)  # nobody is reading yet
         await asyncio.sleep(0.05)
         reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-        os.write(write_fd, b"fresh")
+        os.write(write_fd, fresh[:20])  # half a frame waits for the rest
         await asyncio.sleep(0.05)
-        got = os.read(reader, 100)
+        os.write(write_fd, fresh[20:])
+        await asyncio.sleep(0.05)
+        got = os.read(reader, 1000)
         os.close(write_fd)  # native client exits
         dropped = await asyncio.wait_for(relay, 1)
         os.close(reader)
@@ -78,5 +99,6 @@ def test_relay_drops_audio_until_ffmpeg_reads_then_forwards(tmp_path):
         return got, dropped
 
     got, dropped = asyncio.run(run())
-    assert got == b"fresh"
-    assert dropped == 50
+    assert got == fresh
+    assert dropped == 3
+    assert len(heard) == 4
