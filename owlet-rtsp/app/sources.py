@@ -210,7 +210,12 @@ def overlay_video_args() -> list[str] | None:
         "-g", "15", "-keyint_min", "15",
         # Repeat SPS/PPS before every keyframe, as the camera does. Some
         # players (Protect's iOS app) show black without them in band.
-        "-x264-params", "repeat-headers=1",
+        # The stream header should say 15 fps, as the camera's does. Left to
+        # guess, x264 can declare 30 fps; Protect's iOS app then showed one
+        # frame and black.
+        "-x264-params", "repeat-headers=1:fps=15",
+        # The camera sends no SEI; drop x264's version banner too.
+        "-bsf:v", "filter_units=remove_types=6",
     ]
 
 
