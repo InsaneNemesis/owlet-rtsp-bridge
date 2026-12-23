@@ -21,7 +21,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      ffmpeg curl ca-certificates tini libssl3 \
+      ffmpeg curl ca-certificates tini libssl3 fonts-dejavu-core tzdata \
  && rm -rf /var/lib/apt/lists/*
 
 # MediaMTX is the RTSP/WebRTC/HLS edge. Single static binary, no runtime deps.

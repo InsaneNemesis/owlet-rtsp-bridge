@@ -153,6 +153,59 @@ async def relay_audio(read_fd: int, fifo: str, stop: asyncio.Event,
             os.close(out)
 
 
+# Burned-in date/time label, opt-in with OWLET_OVERLAY=1. Drawing text means
+# decoding and re-encoding every frame in software, so it costs CPU (about half
+# a Pi 5 core at 1080p15) and a little latency. Off, the video is copied as is.
+_OVERLAY_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+_LABEL_OK = re.compile(r"[A-Za-z0-9 ._()#&+-]{0,40}")
+_PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
+
+
+def overlay_video_args(wallclock: bool = False) -> list[str]:
+    """Video output arguments: a copy, or a re-encode with the time drawn on.
+
+    With wallclock, decoded frames are stamped with the time again: the
+    decoder drops the arrival stamps that keep video in step with audio.
+    """
+    if os.environ.get("OWLET_OVERLAY") != "1":
+        return ["-c:v", "copy"]
+    label = os.environ.get("OWLET_OVERLAY_LABEL", "Owlet").strip()
+    if not _LABEL_OK.fullmatch(label):
+        raise SourceUnavailable("Overlay label: up to 40 letters, digits, spaces or . _ ( ) # & + -")
+    preset = os.environ.get("OWLET_OVERLAY_PRESET", "veryfast").strip()
+    if preset not in _PRESETS:
+        raise SourceUnavailable(f"Overlay preset must be one of {', '.join(sorted(_PRESETS))}")
+    maxrate = os.environ.get("OWLET_OVERLAY_MAXRATE", "2500k").strip()
+    if not re.fullmatch(r"[1-9][0-9]{2,4}k", maxrate):
+        raise SourceUnavailable("Overlay max rate must look like 2500k")
+    font = os.environ.get("OWLET_OVERLAY_FONT", _OVERLAY_FONT)
+    # Filter syntax: ':' separates options, so the clock's colons are escaped
+    # twice, once for the option and once for the localtime argument.
+    clock = r"%{localtime\:%Y-%m-%d  %I\\\:%M\\\:%S %p}"
+    text = f"{clock} {label}" if label else clock
+    draw = [f"text='{text}'"]
+    if font and os.path.isfile(font):
+        draw.insert(0, f"fontfile={font}")
+    draw += ["x=w/40", "y=h/30", "fontsize=h/24", "fontcolor=white",
+             "box=1", "boxcolor=black@0.4", "boxborderw=8"]
+    bufsize = f"{int(maxrate[:-1]) * 2}k"
+    chain = "drawtext=" + ":".join(draw)
+    if wallclock:
+        # Frames can leave the decoder in pairs; keep them at least 1/30 s
+        # apart so the stream stays monotonic and plays smoothly.
+        chain = ("setpts='if(isnan(PREV_OUTPTS),RTCTIME/(1000000*TB),"
+                 "max(RTCTIME/(1000000*TB),PREV_OUTPTS+1/(30*TB)))',") + chain
+    return [
+        "-vf", chain,
+        "-fps_mode", "passthrough",
+        "-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
+        "-pix_fmt", "yuv420p", "-crf", "23",
+        "-maxrate", maxrate, "-bufsize", bufsize,
+        # A keyframe every 2 s (15 fps), so a viewer that joins starts quickly.
+        "-g", "30", "-keyint_min", "15",
+    ]
+
+
 def native_plan(camera: dict[str, Any]) -> Plan:
     ip = (camera.get("lan_ip") or "").strip()
     if not ip:
@@ -282,6 +335,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
         input_args=["-f", "h264", "-r", "15", "-i", "pipe:0"],
         feeder=feed,
         note="Connecting. The first start can take 1 to 3 minutes while the camera port is found.",
+        output_args=[*overlay_video_args(), "-an"] if os.environ.get("OWLET_OVERLAY") == "1" else None,
     )
 
     if os.environ.get("OWLET_V2_LIVE_AUDIO") == "1":
@@ -306,6 +360,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
             "-copyts",
             "-use_wallclock_as_timestamps", "1",
             "-thread_queue_size", "512",
+            *(["-threads", "1"] if os.environ.get("OWLET_OVERLAY") == "1" else []),
             "-probesize", "262144",
             "-analyzeduration", "1000000",
             "-f", "h264", "-i", "pipe:0",
@@ -319,7 +374,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
         plan.output_args = [
             "-map", "0:v:0",
             "-map", "1:a:0",
-            "-c:v", "copy",
+            *overlay_video_args(wallclock=True),
             "-c:a", "aac",
             "-ar", "48000",
             "-ac", "2",
