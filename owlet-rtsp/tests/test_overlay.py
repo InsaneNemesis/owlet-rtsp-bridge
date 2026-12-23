@@ -15,7 +15,7 @@ CAMERA = {"id": 1, "lan_ip": "192.0.2.10", "tutk_uid": "ABCDEFGHJKLMNPRSTUVW", "
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     monkeypatch.setattr(sources.shutil, "which", lambda name: f"/usr/bin/{name}")
-    for name in ("OWLET_OVERLAY", "OWLET_OVERLAY_LABEL", "OWLET_OVERLAY_PRESET",
+    for name in ("OWLET_OVERLAY", "OWLET_OVERLAY_VARIANT", "OWLET_OVERLAY_LABEL", "OWLET_OVERLAY_PRESET",
                  "OWLET_OVERLAY_MAXRATE", "OWLET_OVERLAY_FONT", "OWLET_V2_LIVE_AUDIO"):
         monkeypatch.delenv(name, raising=False)
 
@@ -96,3 +96,27 @@ def test_missing_font_falls_back_to_default(monkeypatch):
     monkeypatch.setenv("OWLET_OVERLAY_FONT", "/nonexistent.ttf")
     vf = sources.overlay_video_args()[1]
     assert "fontfile=" not in vf and vf.startswith("drawtext=text=")
+
+
+@pytest.mark.parametrize("variant", ["baseline", "control", "A", "B", "C"])
+def test_overlay_experiment_changes_only_requested_options(monkeypatch, variant):
+    monkeypatch.setenv("OWLET_OVERLAY", "1")
+    expected = sources.overlay_video_args()
+    vf = expected.index("-vf") + 1
+    params = expected.index("-x264-params") + 1
+    if variant == "control":
+        expected[vf] = "null"
+    if variant in {"A", "C"}:
+        expected[vf] = "fps=15:round=near," + expected[vf]
+    if variant in {"B", "C"}:
+        expected[params] += ":sliced-threads=0:slices=1"
+    monkeypatch.setenv("OWLET_OVERLAY_VARIANT", variant)
+    assert sources.overlay_video_args() == expected
+
+
+def test_variant_is_opt_in(monkeypatch):
+    monkeypatch.setenv("OWLET_OVERLAY_VARIANT", "invalid")
+    assert sources.overlay_video_args() is None
+    monkeypatch.setenv("OWLET_OVERLAY", "1")
+    with pytest.raises(sources.SourceUnavailable, match="OWLET_OVERLAY_VARIANT"):
+        sources.overlay_video_args()
