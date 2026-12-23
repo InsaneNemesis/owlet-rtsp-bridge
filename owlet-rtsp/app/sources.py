@@ -198,11 +198,16 @@ def overlay_video_args(wallclock: bool = False) -> list[str]:
     return [
         "-vf", chain,
         "-fps_mode", "passthrough",
+        # The encoder would otherwise use a 1/15 s clock and give pairs of
+        # frames the same timestamp. Players then flicker or show black.
+        "-enc_time_base:v", "1/90000",
+        # Match the camera's own stream: Main profile, level 4.0, and a
+        # keyframe every second (15 frames).
         "-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
+        "-profile:v", "main", "-level:v", "4.0",
         "-pix_fmt", "yuv420p", "-crf", "23",
         "-maxrate", maxrate, "-bufsize", bufsize,
-        # A keyframe every 2 s (15 fps), so a viewer that joins starts quickly.
-        "-g", "30", "-keyint_min", "15",
+        "-g", "15", "-keyint_min", "15",
         # Repeat SPS/PPS before every keyframe, as the camera does. Some
         # players (Protect's iOS app) show black without them in band.
         "-x264-params", "repeat-headers=1",
