@@ -21,8 +21,9 @@ def clean_env(monkeypatch):
 
 
 def test_overlay_off_copies_video():
-    assert sources.overlay_video_args() == ["-c:v", "copy"]
-    assert sources.native_plan(CAMERA).output_args is None
+    assert sources.overlay_video_args() is None
+    plan = sources.native_plan(CAMERA)
+    assert plan.output_args is None and plan.overlay_args is None
 
 
 def test_overlay_on_reencodes_with_label(monkeypatch):
@@ -44,20 +45,31 @@ def test_overlay_on_reencodes_with_label(monkeypatch):
     assert args[args.index("-g") + 1] == "15"
 
 
-def test_overlay_applies_to_video_only_and_audio_plans(monkeypatch):
+def test_overlay_is_a_second_stage(monkeypatch):
+    from app.media import MediaServer, WorkerManager
     monkeypatch.setenv("OWLET_OVERLAY", "1")
-    plan = sources.native_plan(CAMERA)
-    assert "libx264" in plan.output_args and "-an" in plan.output_args
-    assert plan.output_args[plan.output_args.index("-vf") + 1].startswith("drawtext=")
     monkeypatch.setenv("OWLET_V2_LIVE_AUDIO", "1")
     plan = sources.native_plan(CAMERA)
     try:
-        assert "libx264" in plan.output_args
-        vf = plan.output_args[plan.output_args.index("-vf") + 1]
-        assert vf.startswith("setpts='if(isnan(PREV_OUTPTS)") and ",drawtext=" in vf
-        assert plan.output_args[plan.output_args.index("-c:a") + 1] == "aac"
+        # The publisher still copies the camera's video and writes NUT.
+        first = WorkerManager(MediaServer())._ffmpeg_command(plan, "cam-x")
+        assert first[first.index("-c:v") + 1] == "copy"
+        assert first[-3:] == ["-f", "nut", "pipe:1"]
+        second = WorkerManager(MediaServer())._overlay_command(plan, "cam-x")
+        assert second[second.index("-f") + 1] == "nut"
+        assert second[second.index("-threads") + 1] == "1"
+        assert "libx264" in second and second[second.index("-c:a") + 1] == "copy"
+        assert second[-1].endswith("/cam-x") and "-copyts" in second
     finally:
         plan.close()
+
+
+def test_no_overlay_publishes_directly(monkeypatch):
+    from app.media import MediaServer, WorkerManager
+    plan = sources.native_plan(CAMERA)
+    cmd = WorkerManager(MediaServer())._ffmpeg_command(plan, "cam-x")
+    assert cmd[-5:-1] == ["-f", "rtsp", "-rtsp_transport", "tcp"]
+    assert cmd[-1].endswith("/cam-x") and "nut" not in cmd
 
 
 @pytest.mark.parametrize("label", ["a'b", "x:y", "50%", "back\\slash", "x" * 41, "semi;colon"])

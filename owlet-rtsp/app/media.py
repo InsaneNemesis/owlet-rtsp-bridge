@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -220,7 +221,17 @@ class WorkerManager:
 
     # -- planning -----------------------------------------------------
 
-    def _ffmpeg_command(self, plan: Plan, path: str) -> list[str]:
+    def _rtsp_output(self, path: str) -> list[str]:
+        return [
+            "-f",
+            "rtsp",
+            "-rtsp_transport",
+            "tcp",
+            f"rtsp://127.0.0.1:{settings.rtsp_port}/{path}",
+        ]
+
+    def _ffmpeg_command(self, plan: Plan, path: str, output: list[str] | None = None) -> list[str]:
+        """The publisher. With an overlay it writes NUT to stdout instead."""
         cmd = [
             shutil.which("ffmpeg") or "ffmpeg",
             "-hide_banner",
@@ -230,15 +241,37 @@ class WorkerManager:
             "+genpts",
             *plan.input_args,
         ]
-        cmd += [
-            *(plan.output_args or ["-c", "copy"]),
-            "-f",
-            "rtsp",
-            "-rtsp_transport",
-            "tcp",
-            f"rtsp://127.0.0.1:{settings.rtsp_port}/{path}",
+        cmd += [*(plan.output_args or ["-c", "copy"])]
+        if output is None:
+            output = ["-f", "nut", "pipe:1"] if plan.overlay_args else self._rtsp_output(path)
+        return cmd + output
+
+    def _overlay_command(self, plan: Plan, path: str, output: list[str] | None = None) -> list[str]:
+        """Second ffmpeg: decode, draw the overlay, re-encode, publish.
+
+        NUT keeps the first ffmpeg's timestamps, so audio is copied and stays
+        in step with the video.
+        """
+        assert plan.overlay_args
+        return [
+            shutil.which("ffmpeg") or "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-copyts",
+            "-probesize", "262144",
+            "-analyzeduration", "500000",
+            # A threaded decoder holds frames back, and over RTSP that
+            # showed up as about 0.25 s of extra audio delay.
+            "-threads", "1",
+            "-f", "nut",
+            "-i", "pipe:0",
+            "-map", "0:v:0",
+            "-map", "0:a?",
+            *plan.overlay_args,
+            "-c:a", "copy",
+            *(output or self._rtsp_output(path)),
         ]
-        return cmd
 
     async def _run(self, worker: Worker) -> None:
         backoff = 2.0
@@ -259,18 +292,41 @@ class WorkerManager:
             worker.state = "retrying" if worker.restarts else "starting"
             cmd = self._ffmpeg_command(plan, worker.path)
             log.info("starting %s: %s", worker.path, " ".join(cmd[:8]) + " ...")
+            overlay = None
+            stdout: Any = asyncio.subprocess.DEVNULL
             try:
-                worker.proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                )
+                if plan.overlay_args:
+                    read_fd, write_fd = os.pipe()
+                    try:
+                        overlay = await asyncio.create_subprocess_exec(
+                            *self._overlay_command(plan, worker.path),
+                            stdin=read_fd,
+                            stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                    finally:
+                        os.close(read_fd)
+                    stdout = write_fd
+                try:
+                    worker.proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        stdin=asyncio.subprocess.PIPE,
+                        stdout=stdout,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                finally:
+                    if overlay is not None:
+                        os.close(stdout)
             except Exception as exc:
                 plan.close()
+                if overlay is not None and overlay.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        overlay.kill()
+                    await overlay.wait()
                 worker.state = "error"
                 worker.detail = f"failed to spawn ffmpeg: {exc}"
                 return
+            overlay_tail = asyncio.create_task(self._tail(overlay)) if overlay else None
 
             worker.started_at = time.time()
             worker.plan = plan
@@ -279,6 +335,18 @@ class WorkerManager:
             finally:
                 worker.plan = None
                 plan.close()
+                if overlay is not None:
+                    # The publisher has exited, so the overlay sees EOF.
+                    # Give it a moment to flush, then make sure it is gone.
+                    try:
+                        await asyncio.wait_for(overlay.wait(), 2)
+                    except asyncio.TimeoutError:
+                        with contextlib.suppress(ProcessLookupError):
+                            overlay.kill()
+                        await overlay.wait()
+                    tail = await overlay_tail if overlay_tail else ""
+                    if overlay.returncode not in (0, None) and tail:
+                        detail = f"{detail} | overlay: {tail}"
             ran = time.time() - worker.started_at
             worker.proc = None
             worker.started_at = None
@@ -328,6 +396,20 @@ class WorkerManager:
                 rc = await waiter
             stderr_tail = await drain
         return detail or stderr_tail or f"publisher exited ({rc})"
+
+    @staticmethod
+    async def _tail(proc: asyncio.subprocess.Process) -> str:
+        assert proc.stderr
+        tail: list[str] = []
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", "replace").strip()
+            if text:
+                tail.append(text)
+                del tail[:-4]
+        return " | ".join(tail)
 
     async def _drain_stderr(self, worker: Worker) -> str:
         assert worker.proc and worker.proc.stderr

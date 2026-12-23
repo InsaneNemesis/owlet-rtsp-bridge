@@ -37,6 +37,9 @@ class Plan:
     video_seen: float | None = None
     audio_seen: float | None = None
     output_args: list[str] | None = None
+    # Video arguments for a second ffmpeg that draws the overlay. The first
+    # ffmpeg then writes NUT to it instead of publishing.
+    overlay_args: list[str] | None = None
 
     def close_audio_read(self) -> None:
         if self.audio_read_fd is not None:
@@ -161,14 +164,16 @@ _LABEL_OK = re.compile(r"[A-Za-z0-9 ._()#&+-]{0,40}")
 _PRESETS = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
 
 
-def overlay_video_args(wallclock: bool = False) -> list[str]:
-    """Video output arguments: a copy, or a re-encode with the time drawn on.
+def overlay_video_args() -> list[str] | None:
+    """Arguments for the overlay ffmpeg, or None when the overlay is off.
 
-    With wallclock, decoded frames are stamped with the time again: the
-    decoder drops the arrival stamps that keep video in step with audio.
+    The overlay runs in a second ffmpeg that reads the first one's output.
+    Decoding the camera's raw H.264 directly would lose the arrival times
+    that keep video in step with audio; the NUT stream between the two
+    keeps them.
     """
     if os.environ.get("OWLET_OVERLAY") != "1":
-        return ["-c:v", "copy"]
+        return None
     label = os.environ.get("OWLET_OVERLAY_LABEL", "Owlet").strip()
     if not _LABEL_OK.fullmatch(label):
         raise SourceUnavailable("Overlay label: up to 40 letters, digits, spaces or . _ ( ) # & + -")
@@ -190,11 +195,6 @@ def overlay_video_args(wallclock: bool = False) -> list[str]:
              "box=1", "boxcolor=black@0.4", "boxborderw=8"]
     bufsize = f"{int(maxrate[:-1]) * 2}k"
     chain = "drawtext=" + ":".join(draw)
-    if wallclock:
-        # Frames can leave the decoder in pairs; keep them at least 1/30 s
-        # apart so the stream stays monotonic and plays smoothly.
-        chain = ("setpts='if(isnan(PREV_OUTPTS),RTCTIME/(1000000*TB),"
-                 "max(RTCTIME/(1000000*TB),PREV_OUTPTS+1/(30*TB)))',") + chain
     return [
         "-vf", chain,
         "-fps_mode", "passthrough",
@@ -343,7 +343,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
         input_args=["-f", "h264", "-r", "15", "-i", "pipe:0"],
         feeder=feed,
         note="Connecting. The first start can take 1 to 3 minutes while the camera port is found.",
-        output_args=[*overlay_video_args(), "-an"] if os.environ.get("OWLET_OVERLAY") == "1" else None,
+        overlay_args=overlay_video_args(),
     )
 
     if os.environ.get("OWLET_V2_LIVE_AUDIO") == "1":
@@ -368,7 +368,6 @@ def native_plan(camera: dict[str, Any]) -> Plan:
             "-copyts",
             "-use_wallclock_as_timestamps", "1",
             "-thread_queue_size", "512",
-            *(["-threads", "1"] if os.environ.get("OWLET_OVERLAY") == "1" else []),
             "-probesize", "262144",
             "-analyzeduration", "1000000",
             "-f", "h264", "-i", "pipe:0",
@@ -382,7 +381,7 @@ def native_plan(camera: dict[str, Any]) -> Plan:
         plan.output_args = [
             "-map", "0:v:0",
             "-map", "1:a:0",
-            *overlay_video_args(wallclock=True),
+            "-c:v", "copy",
             "-c:a", "aac",
             "-ar", "48000",
             "-ac", "2",
