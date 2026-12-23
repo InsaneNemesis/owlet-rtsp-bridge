@@ -38,6 +38,7 @@ def test_overlay_on_reencodes_with_label(monkeypatch):
     assert args[args.index("-maxrate") + 1] == "2500k"
     assert args[args.index("-bufsize") + 1] == "5000k"
     assert args[args.index("-fps_mode") + 1] == "passthrough"
+    assert args[args.index("-x264-params") + 1] == "repeat-headers=1"
 
 
 def test_overlay_applies_to_video_only_and_audio_plans(monkeypatch):

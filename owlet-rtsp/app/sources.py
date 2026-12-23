@@ -203,6 +203,9 @@ def overlay_video_args(wallclock: bool = False) -> list[str]:
         "-maxrate", maxrate, "-bufsize", bufsize,
         # A keyframe every 2 s (15 fps), so a viewer that joins starts quickly.
         "-g", "30", "-keyint_min", "15",
+        # Repeat SPS/PPS before every keyframe, as the camera does. Some
+        # players (Protect's iOS app) show black without them in band.
+        "-x264-params", "repeat-headers=1",
     ]
 
 
