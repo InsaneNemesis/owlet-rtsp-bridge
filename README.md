@@ -57,7 +57,7 @@ Compose reads the root `.env` file. Run `docker compose up -d` after you change 
 | `OWLET_CERT` | Built-in Owlet signing certificate fingerprint | Certificate fingerprint for Firebase requests. |
 | `OWLET_V2_LIVE_AUDIO` | Empty | Set to `1` to request the camera microphone and publish it as an AAC track (48 kHz stereo, 128 kbps) next to the video. |
 | `OWLET_V2_AUDIO_GAIN_DB` | `10` | Audio gain in dB, from -20 to 30. A limiter keeps peaks below clipping. |
-| `OWLET_OVERLAY` | Empty | Set to `1` to draw the date and time on the video. The video is then re-encoded with x264 instead of copied: about half a Raspberry Pi 5 core at 1080p and 15 fps, plus a little latency. |
+| `OWLET_OVERLAY` | Empty | Set to `1` to draw the date and time on the video. A second ffmpeg then decodes, draws and re-encodes the video with x264: roughly one Raspberry Pi 5 core at 1080p and 15 fps, plus a little latency. Audio is copied. |
 | `OWLET_OVERLAY_LABEL` | `Owlet` | Text after the time. Up to 40 letters, digits, spaces or `. _ ( ) # & + -`. |
 | `OWLET_OVERLAY_PRESET` | `veryfast` | x264 preset: `ultrafast` uses the least CPU, `medium` the most. |
 | `OWLET_OVERLAY_MAXRATE` | `2500k` | Video bitrate cap for the re-encode. |
