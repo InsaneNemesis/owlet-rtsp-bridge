@@ -174,6 +174,9 @@ def overlay_video_args() -> list[str] | None:
     """
     if os.environ.get("OWLET_OVERLAY") != "1":
         return None
+    variant = os.environ.get("OWLET_OVERLAY_VARIANT", "baseline").strip().lower()
+    if variant not in {"baseline", "control", "a", "b", "c"}:
+        raise SourceUnavailable("OWLET_OVERLAY_VARIANT must be baseline, control, A, B or C")
     label = os.environ.get("OWLET_OVERLAY_LABEL", "Owlet").strip()
     if not _LABEL_OK.fullmatch(label):
         raise SourceUnavailable("Overlay label: up to 40 letters, digits, spaces or . _ ( ) # & + -")
@@ -195,6 +198,16 @@ def overlay_video_args() -> list[str] | None:
              "box=1", "boxcolor=black@0.4", "boxborderw=8"]
     bufsize = f"{int(maxrate[:-1]) * 2}k"
     chain = "drawtext=" + ":".join(draw)
+    if variant == "control":
+        chain = "null"  # Keep both stages and the encoder, omit only drawtext.
+    if variant in {"a", "c"}:
+        # Keep the absolute NUT timeline shared with audio. An output CFR
+        # scheduler starting at zero can try to duplicate from the Unix epoch.
+        chain = "fps=15:round=near," + chain
+    params = "repeat-headers=1:fps=15"
+    if variant in {"b", "c"}:
+        # -threads 1 before the input applies to the decoder only.
+        params += ":sliced-threads=0:slices=1"
     return [
         "-vf", chain,
         "-fps_mode", "passthrough",
@@ -213,7 +226,7 @@ def overlay_video_args() -> list[str] | None:
         # The stream header should say 15 fps, as the camera's does. Left to
         # guess, x264 can declare 30 fps; Protect's iOS app then showed one
         # frame and black.
-        "-x264-params", "repeat-headers=1:fps=15",
+        "-x264-params", params,
         # The camera sends no SEI; drop x264's version banner too.
         "-bsf:v", "filter_units=remove_types=6",
     ]
